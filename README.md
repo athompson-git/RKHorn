@@ -6,6 +6,8 @@ A lightweight python library for simulating proton beam-induced charged pion flu
 
 Contact the author: athomps3@uci.edu
 
+The [DUNE three-horn prototype](docs/dune-three-horn.md) tracks injected mesons in a historical three-horn profile without changing the default BNB setup.
+
 #### Requirements
 * python 3.11 or later
 * matplotlib 3.10.6
