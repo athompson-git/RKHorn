@@ -25,7 +25,9 @@ TRACKS_FILE = os.path.join(flux_io.DATA_DIR, "tracks", "horn_3d_tracks.npz")
 Job = tuple[str, float, int, int, float, bool]
 
 
-def run_chunk(job: Job) -> dict:
+def run_chunk(
+    job: Job, transport_backend: str = "python", transport_workers: int = 1,
+) -> dict:
     """Simulates one chunk of a meson sample.
 
     Args:
@@ -38,7 +40,9 @@ def run_chunk(job: Job) -> dict:
     np.random.seed(seed)
     sim = ChargedPionFluxMiniBooNE(
         proton_energy=np.sqrt(P_PROTON**2 + M_P**2), n_samples=n_samples,
-        n_pot=1, horn_current=horn_current, meson_species=species)
+        n_pot=1, horn_current=horn_current, meson_species=species,
+        transport_backend=transport_backend, transport_workers=transport_workers,
+    )
     with contextlib.redirect_stderr(io.StringIO()):
         sim.simulate(discard_zeros=not keep_all, theta_max=theta_max)
     return sim.meson_record()
@@ -46,7 +50,8 @@ def run_chunk(job: Job) -> dict:
 
 def simulate_samples(configs: list[tuple[str, float]], n_samples: int,
                      n_chunks: int, seed: int, theta_max: float,
-                     keep_all: bool) -> list[dict]:
+                     keep_all: bool, transport_backend: str = "python",
+                     transport_workers: int = 1) -> list[dict]:
     """Simulates several meson samples in parallel.
 
     Args:
@@ -65,8 +70,13 @@ def simulate_samples(configs: list[tuple[str, float]], n_samples: int,
              seed + 1000*species_order.index(species) + chunk, theta_max,
              keep_all)
             for species, current in configs for chunk in range(n_chunks)]
-    with Pool(min(len(jobs), os.cpu_count())) as pool:
-        chunks = pool.map(run_chunk, jobs)
+    if transport_backend == "numba":
+        chunks = [run_chunk(job, "numba", transport_workers) for job in jobs]
+    elif transport_backend == "python":
+        with Pool(min(len(jobs), os.cpu_count())) as pool:
+            chunks = pool.map(run_chunk, jobs)
+    else:
+        raise ValueError(f"unknown transport backend: {transport_backend}")
     return [flux_io.merge_records(chunks[k*n_chunks:(k + 1)*n_chunks])
             for k in range(len(configs))]
 
@@ -114,12 +124,21 @@ def main() -> None:
                         help="drop mesons that decay outside the beamline")
     parser.add_argument("--tracks", type=int, default=0,
                         help="also save this many pion trajectories")
+    parser.add_argument("--backend", choices=("python", "numba"),
+                        default="python", help="endpoint transport backend")
+    parser.add_argument("--numba-workers", type=int, default=1,
+                        help="threads used by the Numba backend")
     opts = parser.parse_args()
+    if opts.numba_workers < 1:
+        parser.error("--numba-workers must be positive")
+    if opts.backend != "numba" and opts.numba_workers != 1:
+        parser.error("--numba-workers requires --backend numba")
 
     configs = [(s, NOMINAL_CURRENT[s] if opts.horn_current is None
                 else opts.horn_current) for s in opts.species]
     records = simulate_samples(configs, opts.n, opts.chunks, opts.seed,
-                               opts.theta_max, not opts.in_volume_only)
+                               opts.theta_max, not opts.in_volume_only,
+                               opts.backend, opts.numba_workers)
     for (species, current), record in zip(configs, records):
         if opts.format in ("pickle", "both"):
             path = flux_io.pickle_path(species, current)

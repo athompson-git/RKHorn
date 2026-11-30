@@ -66,7 +66,12 @@ class ChargedPionFluxMiniBooNE:
                  n_samples=10000, n_pot=18.75e20, horn_current=174.0, meson_species="pi_plus",
                  step_size_ns=0.1, verbose=False, absorption="reaction",
                  skin_depth=1.4e-3, air=True, geometry="g4bnb",
-                 sleeve=None, fins=None):
+                 sleeve=None, fins=None, transport_backend="python",
+                 transport_workers=1):
+        if transport_backend not in ("python", "numba"):
+            raise ValueError(f"unknown transport backend: {transport_backend}")
+        self.transport_backend = transport_backend
+        self.transport_workers = transport_workers
         self.n_samples = n_samples
         self.air = air
         self.geometry = geometry
@@ -229,31 +234,65 @@ class ChargedPionFluxMiniBooNE:
         self.phi0 = phis
         proper_times = self.meson_lifetime * np.random.exponential(1.0, self.n_samples)
         decay_draws = np.random.exponential(1.0, self.n_samples)
-        for i, pflux in enumerate(tqdm(self.meson_flux_pre_horn)):
-            p = pflux[0]
-            theta = pflux[1]
-            wgt = pflux[2]
+        endpoints = None
+        if self.transport_backend == "numba":
+            try:
+                if __package__:
+                    from .numba_transport import transport
+                else:
+                    from numba_transport import transport
+            except ModuleNotFoundError as exc:
+                if exc.name != "numba":
+                    raise
+                raise ImportError(
+                    "Install the optional requirements-numba.txt first."
+                ) from exc
+            p, theta, _ = self.meson_flux_pre_horn.T
+            tracks = np.column_stack((
+                self.x0, self.y0, self.z0, p*cos(phis)*sin(theta),
+                p*sin(phis)*sin(theta), p*cos(theta), proper_times,
+            ))
+            solver = self.rksolver
+            if solver.q != self.charge * CHARGE_COULOMBS:
+                from copy import copy
 
-            self.rksolver.set_new_particle(r0=[self.x0[i], self.y0[i], self.z0[i]],
-                                           p0=[p*cos(phis[i])*sin(theta), p*sin(phis[i])*sin(theta), p*cos(theta)],
-                                           charge=self.charge, proper_time=proper_times[i])
-            self.rksolver.simulate(discard_history=True)
+                solver = copy(solver)
+                solver.q = self.charge * CHARGE_COULOMBS
+            endpoints = transport(solver, tracks, self.transport_workers)
+        for i, (p, theta, wgt) in enumerate(tqdm(self.meson_flux_pre_horn)):
+            if endpoints is None:
+                self.rksolver.set_new_particle(
+                    r0=[self.x0[i], self.y0[i], self.z0[i]],
+                    p0=[p*cos(phis[i])*sin(theta), p*sin(phis[i])*sin(theta),
+                        p*cos(theta)], charge=self.charge,
+                    proper_time=proper_times[i],
+                )
+                self.rksolver.simulate(discard_history=True)
+                horn = self.rksolver
+                px, py, pz = horn.px[-1], horn.py[-1], horn.pz[-1]
+                x, y, z = horn.x[-1], horn.y[-1], horn.z[-1]
+                decay_pos, captured = horn.decay_pos, horn.captured
+                depth = horn.optical_depth
+            else:
+                x, y, z, px, py, pz, depth, status, _ = endpoints[i]
+                decay_pos = [x, y, z] if status in (1, 2, 3) else None
+                captured = status == 2
 
-            p_final = sqrt(self.rksolver.px[-1]**2 + self.rksolver.py[-1]**2 + self.rksolver.pz[-1]**2)
-            theta_final = arccos(self.rksolver.pz[-1] / p_final) if p_final > 0.0 else 0.0
-            phi_final = np.arctan2(self.rksolver.py[-1], self.rksolver.px[-1])
+            p_final = sqrt(px**2 + py**2 + pz**2)
+            theta_final = arccos(pz / p_final) if p_final > 0.0 else 0.0
+            phi_final = np.arctan2(py, px)
+            wgt = wgt * exp(-depth)
 
-            wgt = wgt * exp(-self.rksolver.optical_depth)
-
-            # Handle the decays
-            if self.rksolver.decay_pos is not None:  # if the decay already happened in the target or horn
-                decay_in_vol = 0.0 if self.rksolver.captured else self.in_decay_volume(self.rksolver.decay_pos)
+            if decay_pos is not None:
+                decay_in_vol = 0.0 if captured else self.in_decay_volume(
+                    decay_pos
+                )
 
                 if discard_zeros:
                     if decay_in_vol < 1.0:
                         continue
                 
-                self.decay_positions.append(self.rksolver.decay_pos)
+                self.decay_positions.append(decay_pos)
                 self.decay_in_pipe_wgt.append(decay_in_vol)
                 self.kept_rows.append(i)
                 self.pip_p_post_horn.append(p_final)
@@ -267,9 +306,9 @@ class ChargedPionFluxMiniBooNE:
                 decay_length = decay_draws[i] * (p_final*self.meson_lifetime*0.01*C_LIGHT/self.meson_mass)
 
                 # get unit vector of current direction
-                pvec = np.array([self.rksolver.px[-1],self.rksolver.py[-1],self.rksolver.pz[-1]])
+                pvec = np.array([px, py, pz])
                 uvec = pvec / p_final
-                rvec = np.array([self.rksolver.x[-1],self.rksolver.y[-1],self.rksolver.z[-1]])
+                rvec = np.array([x, y, z])
 
                 path_to_stop = max((self.beam_stop_z - rvec[2])/uvec[2], 0.0) if uvec[2] > 0.0 else self.beam_stop_z
                 wgt = wgt * exp(-self.air_optical_depth(p_final, min(decay_length, path_to_stop)))

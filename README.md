@@ -4,6 +4,10 @@
 
 A lightweight python library for simulating proton beam-induced charged pion fluxes and their radiative transport through a magnetic horn focusing system.
 
+For faster BNB production runs, see [the optional Numba backend](docs/numba-transport.md)
+for setup, the CLI and Python API, [Python benchmarks](docs/numba-transport.md#reproduce-the-benchmark)
+and the [Rust comparison](benchmarks/numba-rust.md). Python remains the default.
+
 Contact the author: athomps3@uci.edu
 
 #### Requirements
